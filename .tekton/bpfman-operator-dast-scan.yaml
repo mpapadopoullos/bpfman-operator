@@ -1,0 +1,221 @@
+apiVersion: tekton.dev/v1
+kind: PipelineRun
+metadata:
+  annotations:
+    build.appstudio.openshift.io/repo: https://github.com/openshift/bpfman-operator?rev={{revision}}
+    build.appstudio.redhat.com/commit_sha: '{{revision}}'
+    build.appstudio.redhat.com/target_branch: '{{target_branch}}'
+    pipelinesascode.tekton.dev/max-keep-runs: "3"
+    pipelinesascode.tekton.dev/on-comment: "^/dast$"
+  labels:
+    appstudio.openshift.io/application: bpfman-ystream
+    appstudio.openshift.io/component: bpfman-operator-ystream
+    pipelines.appstudio.openshift.io/type: test
+  name: bpfman-operator-dast-scan
+  namespace: ocp-bpfman-tenant
+spec:
+  pipelineSpec:
+    params:
+      - name: SNAPSHOT
+        type: string
+        description: Konflux SNAPSHOT JSON (unused for manual trigger but required by convention)
+        default: ""
+    tasks:
+      - name: provision-env
+        taskRef:
+          resolver: bundles
+          params:
+            - name: name
+              value: eaas-provision-space
+            - name: bundle
+              value: quay.io/konflux-ci/tekton-catalog/task-eaas-provision-space:0.1@sha256:8a344ed61dfeabf741f3f08892414f223ade1849f995da0db172e79c4afc21a3
+            - name: kind
+              value: task
+        params:
+          - name: ownerName
+            value: $(context.pipelineRun.name)
+          - name: ownerUid
+            value: $(context.pipelineRun.uid)
+
+      - name: provision-cluster
+        runAfter:
+          - provision-env
+        taskSpec:
+          results:
+            - name: clusterName
+              value: "$(steps.create-cluster.results.clusterName)"
+          steps:
+            - name: pick-version
+              ref:
+                resolver: git
+                params:
+                  - name: url
+                    value: https://github.com/konflux-ci/build-definitions.git
+                  - name: revision
+                    value: main
+                  - name: pathInRepo
+                    value: stepactions/eaas-get-latest-openshift-version-by-prefix/0.1/eaas-get-latest-openshift-version-by-prefix.yaml
+              params:
+                - name: prefix
+                  value: "4.17."
+            - name: create-cluster
+              ref:
+                resolver: git
+                params:
+                  - name: url
+                    value: https://github.com/konflux-ci/build-definitions.git
+                  - name: revision
+                    value: main
+                  - name: pathInRepo
+                    value: stepactions/eaas-create-ephemeral-cluster-hypershift-aws/0.1/eaas-create-ephemeral-cluster-hypershift-aws.yaml
+              params:
+                - name: eaasSpaceSecretRef
+                  value: $(tasks.provision-env.results.secretRef)
+                - name: version
+                  value: "$(steps.pick-version.results.version)"
+                - name: instanceType
+                  value: "m5.large"
+
+      - name: install-operator
+        runAfter:
+          - provision-cluster
+        taskSpec:
+          volumes:
+            - name: credentials
+              emptyDir: {}
+          steps:
+            - name: get-kubeconfig
+              ref:
+                resolver: git
+                params:
+                  - name: url
+                    value: https://github.com/konflux-ci/build-definitions.git
+                  - name: revision
+                    value: main
+                  - name: pathInRepo
+                    value: stepactions/eaas-get-ephemeral-cluster-credentials/0.1/eaas-get-ephemeral-cluster-credentials.yaml
+              params:
+                - name: eaasSpaceSecretRef
+                  value: $(tasks.provision-env.results.secretRef)
+                - name: clusterName
+                  value: "$(tasks.provision-cluster.results.clusterName)"
+                - name: credentials
+                  value: credentials
+            - name: install-bpfman
+              image: registry.redhat.io/openshift4/ose-cli:latest
+              env:
+                - name: KUBECONFIG
+                  value: "/credentials/$(steps.get-kubeconfig.results.kubeconfig)"
+              volumeMounts:
+                - name: credentials
+                  mountPath: /credentials
+              script: |
+                #!/bin/bash
+                set -euo pipefail
+
+                echo "=== Installing bpfman-operator ==="
+
+                cat <<'SUB' | oc apply -f -
+                apiVersion: v1
+                kind: Namespace
+                metadata:
+                  name: bpfman
+                ---
+                apiVersion: operators.coreos.com/v1
+                kind: OperatorGroup
+                metadata:
+                  name: bpfman-og
+                  namespace: bpfman
+                spec: {}
+                ---
+                apiVersion: operators.coreos.com/v1alpha1
+                kind: Subscription
+                metadata:
+                  name: bpfman-operator
+                  namespace: bpfman
+                spec:
+                  channel: stable
+                  installPlanApproval: Automatic
+                  name: bpfman-operator
+                  source: community-operators
+                  sourceNamespace: openshift-marketplace
+                SUB
+
+                echo "Waiting for CSV to succeed..."
+                timeout=300
+                elapsed=0
+                while [ $elapsed -lt $timeout ]; do
+                  phase=$(oc get csv -n bpfman --no-headers 2>/dev/null | grep bpfman | awk '{print $NF}' || true)
+                  if [ "$phase" = "Succeeded" ]; then
+                    echo "bpfman-operator installed successfully"
+                    break
+                  fi
+                  echo "  CSV phase: $phase (${elapsed}s)"
+                  sleep 10
+                  elapsed=$((elapsed + 10))
+                done
+
+                if [ "$phase" != "Succeeded" ]; then
+                  echo "ERROR: bpfman-operator did not reach Succeeded within ${timeout}s"
+                  exit 1
+                fi
+
+                echo "Waiting for operator pods..."
+                oc wait --for=condition=Ready pod -l control-plane=controller-manager \
+                  -n bpfman --timeout=120s || true
+
+                echo "=== bpfman-operator pods ==="
+                oc get pods -n bpfman
+
+                echo "=== bpfman services ==="
+                oc get svc -n bpfman
+
+      - name: rapidast-check
+        runAfter:
+          - install-operator
+        taskRef:
+          resolver: git
+          params:
+            - name: url
+              value: https://github.com/redhatproductsecurity/rapidast
+            - name: revision
+              value: development
+            - name: pathInRepo
+              value: examples/konflux/rapidast-check.yaml
+        params:
+          - name: KUBECONFIG_SECRET
+            value: "$(tasks.provision-env.results.secretRef)"
+          - name: PORT_FORWARD_TARGETS
+            value: "service/bpfman-controller-manager-metrics-service 8443:8443 -n bpfman"
+          - name: RAPIDAST_CONFIG_VALUE
+            value: |
+              config:
+                configVersion: 6
+                results:
+                  exclusions:
+                    rules:
+                      - name: "Exclude findings below Important"
+                        cel_expression: ".result.level != 'error' && .result.level != 'warning'"
+
+              application:
+                shortName: "bpfman-operator-metrics"
+                url: "https://127.0.0.1:8443"
+
+              scanners:
+                zap:
+                  spider:
+                    maxDuration: 2
+                    url: "https://127.0.0.1:8443/metrics"
+                  passiveScan:
+                    disabledRules: "2,10015,10024,10027,10054,10096,10109,10112"
+                  activeScan:
+                    policy: "API-scan-minimal"
+                  report:
+                    format:
+                      - "json"
+                      - "html"
+                      - "sarif"
+                  miscOptions:
+                    enableUI: false
+                    updateAddons: false
+  timeout: "2h"
